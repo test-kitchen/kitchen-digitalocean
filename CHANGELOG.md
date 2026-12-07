@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.17.1](https://github.com/test-kitchen/kitchen-digitalocean/compare/v0.17.0...v0.17.1) (2026-12-07)
+
+
+### Bug Fixes
+
+* allow Test Kitchen 5 ([eeb84a0](https://github.com/test-kitchen/kitchen-digitalocean/commit/eeb84a03dabd87195285bc36499aac903e0d6ef5))
+
 ## [0.17.0](https://github.com/test-kitchen/kitchen-digitalocean/compare/v0.16.2...v0.17.0) (2026-08-24)
 
 
