@@ -133,6 +133,7 @@ per platform or per suite.
 | `region` | `$DIGITALOCEAN_REGION`, else `nyc1` | Datacenter region slug, e.g. `nyc3`, `lon1`, `sfo3`. |
 | `size` | `s-1vcpu-1gb` | Droplet size slug. |
 | `image` | derived from the platform name | Image slug or private image ID. |
+| `sealed_verification_id` | none | Confirm sealing for [one successful verification](#publishing-a-private-snapshot). |
 | `server_name` | generated | Droplet name. Generated names are unique per instance, user and workstation. |
 | `username` | `root` | SSH user Test Kitchen connects as. |
 | `port` | `22` | SSH port. |
@@ -214,6 +215,90 @@ platforms:
 ```
 
 `doctl compute image list --public` lists every slug available to your account.
+
+## Publishing a private snapshot
+
+Use a version of Test Kitchen with the verified
+[`publish(state)` hook](https://github.com/test-kitchen/test-kitchen/pull/2222).
+This workflow uses separate verify, seal, publish and destroy steps. Avoid
+`kitchen build` here. It would replace the source before you could confirm
+sealing for its new verification ID.
+
+Use a dedicated Linux Droplet created by this driver with no attached volumes
+or existing snapshots. Older state still works for create and destroy. It
+lacks the creation fingerprint needed to publish. Keep the same Kitchen
+directory, API endpoint, account and region throughout. Protect the state
+directory and prevent other operators from changing the Droplet during capture.
+
+Keep the local clock synchronised with UTC. The driver checks the complete
+Droplet action history before requesting the snapshot and before reporting
+success. It accepts creation, clean shutdown or power off, and its own snapshot.
+A rebuild or restore can replace the verified disk even when the ID and IP
+stay the same. Missing history or other actions require a new source.
+
+The token needs permission to read the Droplet, its image, volume inventory,
+actions and snapshots, and to [request a snapshot](https://github.com/digitalocean/openapi/blob/main/specification/resources/droplets/dropletActions_post.yml)
+(`droplet:update` and `image:create`). Missing inventory or an unknown guest
+distribution stops publication. A snapshot contains the root disk, including
+any secrets left on it. Anyone with sufficient access to the account may use it.
+
+### Live acceptance check
+
+Run this check later in a disposable account with two different SSH keys.
+The automated tests use synthetic responses and cannot verify guest hygiene.
+
+1. Use only the build key for the source. Run
+   `cinc kitchen verify default-ubuntu-24`. Check the tests passed. Record
+   the source ID, a harmless build marker and the guest's machine ID and SSH
+   host key fingerprints for comparison.
+1. Seal the guest using your distribution's image preparation procedure.
+   Remove build keys from all users, credentials, user data, provisioning
+   files, logs and shell history. Reset cloud-init and machine identity, and
+   arrange for SSH host keys to regenerate on first boot. Shut down cleanly.
+   Confirm the Droplet is off and unlocked. The driver cannot inspect the disk
+   or perform these steps for you.
+1. Read `last_action_id` from `.kitchen/default-ubuntu-24.yml` after this
+   successful verify. Set `driver.sealed_verification_id` in the local Kitchen
+   configuration to that exact UUID to attest to sealing. Never derive this
+   setting automatically. Any later verification requires a fresh seal.
+1. Run `cinc kitchen publish default-ubuntu-24`. Record the reported numeric
+   image ID and region. Check that the snapshot belongs to the source and is
+   private and available. The driver never shares or transfers it.
+1. Run `cinc kitchen destroy default-ubuntu-24`. Confirm the source is gone
+   and the snapshot remains. Remove the seal setting. Set `driver.image` to
+   the returned integer, keep the same region and choose a size with sufficient
+   disk space. Configure only the new key and its matching transport key.
+1. Run `cinc kitchen create default-ubuntu-24`. Before converging, check that
+   the fresh Droplet has the expected image ID and build marker. Verify login
+   with the new key, refusal of the build key with SSH agent fallback disabled,
+   fresh host keys and machine ID, and absence of build credentials.
+1. Destroy the fresh Droplet. Delete the test snapshot separately by its exact
+   ID after confirming ownership. Check both Droplets and the snapshot are gone.
+   Stopped Droplets and retained snapshots can incur charges.
+
+### Retries and cleanup
+
+The driver reserves `.kitchen/digitalocean/<droplet-id>.json` before submitting
+the action. Keep this private receipt with the Kitchen state. It records the
+source, verification-specific name, region, request and action times, action ID,
+first observed snapshot ID, creation and readiness times as they become known.
+It survives destroy. Each polling stage uses
+`server_wait_interval` and `server_wait_timeout`.
+
+After a timeout, retry the same publish with the same state and receipt. It
+rechecks the recorded action and image. If the response was lost before an
+action ID could be saved, the driver refuses to submit again. Inspect the
+Droplet's actions, snapshot IDs and receipt together. Never clear the receipt
+to force a retry or delete an image by name. Resolve outstanding actions and
+remove only confirmed test resources. Start with a new source if the previous
+attempt cannot be resumed. Publication itself leaves the source and any
+partial snapshot in place on failure.
+
+An ambiguous snapshot inventory blocks further publication from this source,
+even if only one snapshot remains later. Re-verifying also invalidates the
+seal. A new verification ID cannot resume an existing request. Inspect the
+recorded action, account for any resulting snapshot, then destroy the source
+and create, verify and seal a fresh Droplet. Keep the old receipt for audit.
 
 ## Examples
 

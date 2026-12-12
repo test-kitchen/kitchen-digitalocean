@@ -44,6 +44,8 @@ module Kitchen
     # @see https://docs.digitalocean.com/reference/api/api-reference/ DigitalOcean API reference
     # @author Greg Fitzgerald <greg@gregf.org>
     class Digitalocean < Kitchen::Driver::Base
+      require_relative "digitalocean/snapshot_publisher"
+
       kitchen_driver_api_version 2
 
       plugin_version Kitchen::Driver::DIGITALOCEAN_VERSION
@@ -116,6 +118,7 @@ module Kitchen
       default_config :vpcs, nil
       default_config :server_wait_interval, 8
       default_config :server_wait_timeout, 600
+      default_config :sealed_verification_id, nil
 
       default_config :api_url do
         ENV["DIGITALOCEAN_API_URL"] || "https://api.digitalocean.com"
@@ -144,7 +147,8 @@ module Kitchen
       # failed.
       #
       # @param state [Hash] mutable instance state, populated with
-      #   `:server_id`, `:hostname`, `:username` and `:port`
+      #   `:server_id`, `:hostname`, `:username`, `:port` and the
+      #   `:digitalocean_source` fingerprint for later publication
       # @return [void]
       # @raise [Kitchen::ActionFailed] if the API rejects the request, or the
       #   Droplet does not get a public IPv4 address before
@@ -169,8 +173,20 @@ module Kitchen
         attach_firewalls(droplet)
 
         instance.transport.connection(state, &:wait_until_ready)
+        state[:digitalocean_source] = SnapshotSource.identity(droplet, instance.name, config[:api_url])
         info("(ssh ready)")
         debug("digitalocean:create #{state[:hostname]}")
+      end
+
+      # Publishes a private snapshot without modifying the verified source.
+      #
+      # @param state [Hash] verified Kitchen state
+      # @return [Integer] ready snapshot ID for the image setting
+      # @raise [Kitchen::ActionFailed] if the source or snapshot cannot be verified
+      def publish(state)
+        source = SnapshotSource.new(state, instance.name, config)
+        publisher = SnapshotPublisher.new(client, source, config[:kitchen_root], method(:wait_until))
+        publisher.publish { |message| info(message) }
       end
 
       # Destroys the Droplet recorded in `state`, if there is one.
@@ -179,8 +195,8 @@ module Kitchen
       # status, so the method polls until the Droplet becomes active and only
       # then issues the delete.
       #
-      # @param state [Hash] mutable instance state; `:server_id` and
-      #   `:hostname` are removed once the Droplet is gone
+      # @param state [Hash] mutable instance state; `:server_id`,
+      #   `:hostname` and `:digitalocean_source` are removed once the Droplet is gone
       # @return [void]
       # @raise [Kitchen::ActionFailed] if the API rejects the request, or the
       #   Droplet does not leave the `new` status before
@@ -206,6 +222,7 @@ module Kitchen
 
         state.delete(:server_id)
         state.delete(:hostname)
+        state.delete(:digitalocean_source)
       end
 
       # Resolves the configured platform name to a DigitalOcean image slug.
