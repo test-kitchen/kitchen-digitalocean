@@ -16,8 +16,14 @@ RSpec.describe Kitchen::Driver::Digitalocean, "#publish" do
   end
   let(:source) { droplet_payload(status: "off", volume_ids: []) }
   let(:name) { "kitchen-1234-#{verification}" }
-  let(:action) { { id: 56, type: "snapshot", resource_type: "droplet", resource_id: 1234, status: "completed" } }
-  let(:snapshot) { { id: "789", name: name, resource_type: "droplet", resource_id: "1234", regions: ["nyc1"] } }
+  let(:now) { Time.utc(2026, 3, 1) }
+  let(:action) do
+    { id: 56, type: "snapshot", resource_type: "droplet", resource_id: 1234, status: "completed",
+      started_at: now.iso8601, completed_at: now.iso8601, region_slug: "nyc1" }
+  end
+  let(:creation) { action.merge(id: 21, type: "create", started_at: source[:created_at], completed_at: source[:created_at]) }
+  let(:history) { "#{actions}?page=1&per_page=200" }
+  let(:snapshot) { { id: "789", created_at: now.iso8601, name: name, resource_type: "droplet", resource_id: "1234", regions: ["nyc1"] } }
   let(:image) { { id: 789, name: name, type: "snapshot", public: false, regions: ["nyc1"], status: "available" } }
   let(:api) { "#{DigitalOceanAPI::API_ROOT}/v2" }
   let(:actions) { "#{api}/droplets/1234/actions" }
@@ -29,7 +35,16 @@ RSpec.describe Kitchen::Driver::Digitalocean, "#publish" do
     end
   end
 
-  before { state }
+  before do
+    state
+    start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    allow(Time).to receive(:now) { now + (Process.clock_gettime(Process::CLOCK_MONOTONIC) - start) }
+    stub_request(:get, history).to_return(page(creation), page(action, creation))
+  end
+
+  def page(*entries)
+    response(actions: entries, meta: { total: entries.size })
+  end
 
   def response(body, status = 200)
     { status: status, body: body.to_json, headers: DigitalOceanAPI::JSON_HEADERS }
@@ -38,7 +53,7 @@ RSpec.describe Kitchen::Driver::Digitalocean, "#publish" do
   def stub_publication
     stub_droplet_find(droplets: [source, source.merge(snapshot_ids: [789])])
     stub_request(:post, actions).with(body: { type: "snapshot", name: name })
-      .to_return(response({ action: action.merge(status: "in-progress") }, 201))
+      .to_return(response({ action: action.merge(status: "in-progress", completed_at: nil) }, 201))
     stub_request(:get, "#{actions}/56").to_return(response(action: action))
     stub_request(:get, "#{api}/snapshots/789").to_return(response(snapshot: snapshot))
     stub_request(:get, "#{api}/images/789").to_return(response(image: image))
@@ -119,7 +134,7 @@ RSpec.describe Kitchen::Driver::Digitalocean, "#publish" do
   it "waits through action progress, snapshot propagation and regional image readiness" do
     stub_publication
     stub_droplet_find(droplets: [source, source, source.merge(snapshot_ids: [789])])
-    stub_request(:get, "#{actions}/56").to_return(response(action: action.merge(status: "in-progress")),
+    stub_request(:get, "#{actions}/56").to_return(response(action: action.merge(status: "in-progress", completed_at: nil)),
                                                  response(action: action))
     stub_request(:get, "#{api}/snapshots/789").to_return(response({}, 404), response(snapshot: snapshot))
     stub_request(:get, "#{api}/images/789").to_return(
@@ -182,7 +197,7 @@ RSpec.describe Kitchen::Driver::Digitalocean, "#publish" do
     expect(WebMock).not_to have_requested(:get, "#{actions}/56")
   end
 
-  [{ id: 99 }, { resource_id: 23 }, { resource_type: "volume" }, { type: "shutdown" },
+  [{ id: 56.0 }, { resource_id: 1234.0 }, { id: 99 }, { resource_id: 23 }, { resource_type: "volume" }, { type: "shutdown" },
    { status: "errored" }, { status: "unknown" }].each do |change|
     it "refuses a failed or unrelated action #{change}" do
       stub_publication
@@ -194,7 +209,7 @@ RSpec.describe Kitchen::Driver::Digitalocean, "#publish" do
 
   it "resumes the exact action after timeout without trusting a different verification" do
     stub_publication
-    stub_request(:get, "#{actions}/56").to_return(response(action: action.merge(status: "in-progress")),
+    stub_request(:get, "#{actions}/56").to_return(response(action: action.merge(status: "in-progress", completed_at: nil)),
                                                  response(action: action))
     expect { driver.publish(state) }.to raise_error(Kitchen::ActionFailed, /Timed out.*56/)
     other = verification.sub("a122", "b122")
@@ -208,6 +223,114 @@ RSpec.describe Kitchen::Driver::Digitalocean, "#publish" do
     stub_publication
     stub_droplet_find(droplets: [source, source.merge(snapshot_ids: [789, 790])])
     expect { driver.publish(state) }.to raise_error(Kitchen::ActionFailed, /Ambiguous/)
+    stub_droplet_find(droplets: [source.merge(snapshot_ids: [789])])
+    expect { build_driver(options).publish(state) }.to raise_error(Kitchen::ActionFailed, /Ambiguous/)
+  end
+
+  it "persists the candidate before a 404, even across an interrupted publish" do
+    stub_publication
+    stub_request(:get, "#{api}/snapshots/789").to_return(response({}, 404))
+    expect { driver.publish(state) }.to raise_error(Kitchen::ActionFailed, /Timed out/)
+    stub_droplet_find(droplets: [source.merge(snapshot_ids: [790])])
+    stub_request(:get, "#{api}/snapshots/790").to_return(response(snapshot: snapshot.merge(id: "790")))
+    stub_request(:get, "#{api}/images/790").to_return(response(image: image.merge(id: 790)))
+    expect { build_driver(options).publish(state) }.to raise_error(Kitchen::ActionFailed, /changed/)
+    expect(WebMock).not_to have_requested(:get, "#{api}/snapshots/790")
+  end
+
+  %w[rebuild restore].each do |type|
+    it "rejects a same-image #{type} before submitting" do
+      stub_publication
+      stub_request(:get, history).to_return(page(action.merge(type: type), creation))
+      expect { driver.publish(state) }.to raise_error(Kitchen::ActionFailed, /history/)
+      expect(WebMock).not_to have_requested(:post, actions)
+    end
+  end
+
+  it "checks history again before returning on resume" do
+    stub_publication
+    expect(driver.publish(state)).to eq(789)
+    stub_request(:get, history).to_return(page(action.merge(id: 57, type: "restore"), action, creation))
+    expect { build_driver(options).publish(state) }.to raise_error(Kitchen::ActionFailed, /history/)
+    expect(WebMock).to have_requested(:post, actions).once
+  end
+
+  it "rejects missing, truncated and unrelated action histories" do
+    stub_publication
+    [page(), response(actions: [creation]), response(actions: [creation], meta: { total: 2 }),
+     page(creation.merge(resource_id: 1235)), page(creation.merge(type: "shutdown"))].each do |bad_page|
+      stub_droplet_find(droplets: [source])
+      stub_request(:get, history).to_return(bad_page)
+      expect { driver.publish(state) }.to raise_error(Kitchen::ActionFailed, /history/)
+    end
+    expect(WebMock).not_to have_requested(:post, actions)
+  end
+
+  it "rejects history containing another snapshot after the inventory becomes ready" do
+    stub_publication
+    stub_request(:get, history).to_return(page(creation), page(action.merge(id: 99), creation))
+    expect { driver.publish(state) }.to raise_error(Kitchen::ActionFailed, /Conflicting/)
+    expect(log_output).not_to include("Published")
+  end
+
+  it "stops before submission if the clock predates the source" do
+    stub_publication
+    allow(Time).to receive(:now).and_return(Time.utc(2025, 1, 1))
+    expect { driver.publish(state) }.to raise_error(Kitchen::ActionFailed, /creation time/)
+    expect(WebMock).not_to have_requested(:post, actions)
+  end
+
+  it "checks every page of history" do
+    stub_publication
+    first = Array.new(200) { |i| creation.merge(id: i + 100, type: "shutdown") }
+    stub_request(:get, history).to_return(response(actions: first, meta: { total: 201 }), page(action, creation))
+    stub_request(:get, "#{actions}?page=2&per_page=200").to_return(response(actions: [creation], meta: { total: 201 }))
+    expect(driver.publish(state)).to eq(789)
+    expect(WebMock).to have_requested(:get, "#{actions}?page=2&per_page=200")
+  end
+
+  [{ started_at: "2025-01-01T00:00:00Z" }, { started_at: "2026-02-28T00:00:00Z" },
+   { started_at: nil }, { started_at: "invalid" }, { started_at: "invalidZ" }, { region_slug: "lon1" },
+   { status: "in-progress" },
+   { region: { slug: "lon1" } }, { completed_at: "2025-01-01T00:00:00Z" }].each do |change|
+    it "rejects contradictory action evidence at submission #{change}" do
+      stub_publication
+      stub_request(:post, actions).to_return(response({ action: action.merge(change) }, 201))
+      expect { driver.publish(state) }.to raise_error(Kitchen::ActionFailed)
+      expect(WebMock).not_to have_requested(:get, "#{actions}/56")
+    end
+  end
+
+  it "pins the action start even if a later timestamp appears plausible on retry" do
+    stub_publication
+    stub_request(:get, "#{actions}/56").to_return(response(action: action.merge(status: "in-progress", completed_at: nil)),
+      response(action: action.merge(started_at: (now + 1).iso8601, completed_at: (now + 2).iso8601)))
+    expect { driver.publish(state) }.to raise_error(Kitchen::ActionFailed, /Timed out/)
+    allow(Time).to receive(:now).and_return(now + 3)
+    expect { build_driver(options).publish(state) }.to raise_error(Kitchen::ActionFailed, /time/)
+  end
+
+  it "rejects changed completion time on a previously confirmed action" do
+    stub_publication
+    expect(driver.publish(state)).to eq(789)
+    allow(Time).to receive(:now).and_return(now + 2)
+    stub_request(:get, "#{actions}/56").to_return(response(action: action.merge(completed_at: (now + 1).iso8601)))
+    expect { build_driver(options).publish(state) }.to raise_error(Kitchen::ActionFailed, /completion time/)
+  end
+
+  it "rejects a snapshot older than the action" do
+    stub_publication
+    stub_request(:get, "#{api}/snapshots/789").to_return(response(snapshot: snapshot.merge(created_at: (now - 1).iso8601)))
+    expect { driver.publish(state) }.to raise_error(Kitchen::ActionFailed, /time/)
+  end
+
+  it "requires the snapshot itself to reach the source region" do
+    stub_publication
+    stub_request(:get, "#{api}/snapshots/789").to_return(response(snapshot: snapshot.merge(regions: ["lon1"])),
+      response(snapshot: snapshot))
+    expect { driver.publish(state) }.to raise_error(Kitchen::ActionFailed, /Timed out/)
+    expect(WebMock).not_to have_requested(:get, "#{api}/images/789")
+    expect(build_driver(options).publish(state)).to eq(789)
   end
 
   it "pins the first confirmed snapshot while waiting for the image" do
@@ -219,7 +342,7 @@ RSpec.describe Kitchen::Driver::Digitalocean, "#publish" do
     expect(WebMock).to have_requested(:post, actions).once
   end
 
-  [{ resource_type: "volume" }, { resource_id: "99" }, { name: "collision" }, { id: "55" }].each do |change|
+  [{ id: 789.0 }, { resource_type: "volume" }, { resource_id: "99" }, { name: "collision" }, { id: "55" }].each do |change|
     it "rejects a snapshot with mismatched provenance #{change}" do
       stub_publication
       stub_request(:get, "#{api}/snapshots/789").to_return(response(snapshot: snapshot.merge(change)))
@@ -227,7 +350,7 @@ RSpec.describe Kitchen::Driver::Digitalocean, "#publish" do
     end
   end
 
-  [{ id: 99 }, { public: true }, { public: nil }, { type: "backup" }, { name: "other" },
+  [{ created_at: "2025-01-01T00:00:00Z" }, { id: 789.0 }, { id: 99 }, { public: true }, { public: nil }, { type: "backup" }, { name: "other" },
    { status: "deleted" }, { status: nil }, { regions: ["lon1"] }].each do |change|
     it "never announces or deletes an unsuitable image #{change}" do
       stub_publication

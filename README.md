@@ -219,7 +219,7 @@ platforms:
 ## Publishing a private snapshot
 
 Use a version of Test Kitchen with the verified
-[`publish(state)` hook](https://github.com/test-kitchen/test-kitchen/pull/2219).
+[`publish(state)` hook](https://github.com/test-kitchen/test-kitchen/pull/2222).
 This workflow uses separate verify, seal, publish and destroy steps. Avoid
 `kitchen build` here. It would replace the source before you could confirm
 sealing for its new verification ID.
@@ -229,6 +229,12 @@ or existing snapshots. Older state still works for create and destroy. It
 lacks the creation fingerprint needed to publish. Keep the same Kitchen
 directory, API endpoint, account and region throughout. Protect the state
 directory and prevent other operators from changing the Droplet during capture.
+
+Keep the local clock synchronised with UTC. The driver checks the complete
+Droplet action history before requesting the snapshot and before reporting
+success. It accepts creation, clean shutdown or power off, and its own snapshot.
+A rebuild or restore can replace the verified disk even when the ID and IP
+stay the same. Missing history or other actions require a new source.
 
 The token needs permission to read the Droplet, its image, volume inventory,
 actions and snapshots, and to [request a snapshot](https://github.com/digitalocean/openapi/blob/main/specification/resources/droplets/dropletActions_post.yml)
@@ -274,8 +280,9 @@ The automated tests use synthetic responses and cannot verify guest hygiene.
 
 The driver reserves `.kitchen/digitalocean/<droplet-id>.json` before submitting
 the action. Keep this private receipt with the Kitchen state. It records the
-source, verification-specific name, region, action ID, snapshot ID and readiness
-time as they become known. It survives destroy. Each polling stage uses
+source, verification-specific name, region, request and action times, action ID,
+first observed snapshot ID, creation and readiness times as they become known.
+It survives destroy. Each polling stage uses
 `server_wait_interval` and `server_wait_timeout`.
 
 After a timeout, retry the same publish with the same state and receipt. It
@@ -286,6 +293,12 @@ to force a retry or delete an image by name. Resolve outstanding actions and
 remove only confirmed test resources. Start with a new source if the previous
 attempt cannot be resumed. Publication itself leaves the source and any
 partial snapshot in place on failure.
+
+An ambiguous snapshot inventory blocks further publication from this source,
+even if only one snapshot remains later. Re-verifying also invalidates the
+seal. A new verification ID cannot resume an existing request. Inspect the
+recorded action, account for any resulting snapshot, then destroy the source
+and create, verify and seal a fresh Droplet. Keep the old receipt for audit.
 
 ## Examples
 

@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require_relative "snapshot_evidence"
+require_relative "snapshot_history"
 require_relative "snapshot_source"
 require_relative "snapshot_receipt"
 
@@ -8,6 +10,8 @@ module Kitchen
     class Digitalocean
       # One private, regional snapshot from one stopped Droplet.
       class SnapshotPublisher
+        include SnapshotEvidence
+
         # @param client [DropletKit::Client] the driver's configured client
         # @param source [SnapshotSource] verified source
         # @param root [String] Kitchen project root
@@ -15,6 +19,7 @@ module Kitchen
         def initialize(client, source, root, wait)
           @client = client
           @source = source
+          @history = SnapshotHistory.new(client, source)
           @receipt = SnapshotReceipt.new(root, source)
           @wait = wait
         end
@@ -24,6 +29,7 @@ module Kitchen
         def publish
           action_id = @receipt.resume || submit
           yield "DigitalOcean snapshot action #{action_id} for Droplet #{@source.id}"
+          action = nil
           @wait.call("snapshot action #{action_id}") do
             action = @client.droplet_actions.find(droplet_id: @source.id, id: action_id)
             validate_action(action, action_id)
@@ -31,6 +37,7 @@ module Kitchen
           end
 
           @wait.call("private image for Droplet #{@source.id}") { image_ready? }
+          @history.check!(action)
           id = @receipt.snapshot_id
           @receipt.mark_ready
           yield "Published private DigitalOcean snapshot #{id} in #{@source.region} (image: #{id})"
@@ -52,10 +59,10 @@ module Kitchen
             raise ActionFailed, "Use an unlocked Droplet with no previous snapshots"
           end
 
+          @history.check!
           @receipt.reserve
           action = @client.droplet_actions.snapshot(droplet_id: @source.id, name: @source.name)
           validate_action(action, action.id)
-          @receipt.record(action_id: action.id)
           action.id
         end
 
@@ -63,27 +70,27 @@ module Kitchen
         # @param id [Integer] expected action ID
         # @return [void]
         def validate_action(action, id)
-          unless id.is_a?(Integer) && id > 0 && action.id == id && action.type == "snapshot" &&
-              action.resource_type == "droplet" && action.resource_id == @source.id
+          unless valid_id?(id) && id.eql?(action.id) && action.type == "snapshot" &&
+              action.resource_type == "droplet" && @source.id.eql?(action.resource_id) &&
+              matching_region?(@source.region, action.region_slug, action.region&.slug)
             raise ActionFailed, "Unexpected DigitalOcean snapshot action"
           end
-          return if %w{in-progress completed}.include?(action.status)
+          unless %w{in-progress completed}.include?(action.status)
+            raise ActionFailed, "DigitalOcean snapshot action #{id} failed or returned an unknown status"
+          end
 
-          raise ActionFailed, "DigitalOcean snapshot action #{id} failed or returned an unknown status"
+          @receipt.observe_action(action)
         end
 
         # @return [Boolean] the one new snapshot is private and available
         def image_ready?
           droplet = @client.droplets.find(id: @source.id)
-          ids = @source.snapshot_ids(droplet)
-          return false if ids.empty? || droplet.locked != false
+          id = @receipt.observe_inventory(@source.snapshot_ids(droplet))
+          id && droplet.locked == false && regional_snapshot?(id) && private_image_available?(id)
+        end
 
-          id = ids.first
-          unless ids.length == 1 && id.is_a?(Integer) && id > 0 &&
-              (@receipt.snapshot_id.nil? || @receipt.snapshot_id == id)
-            raise ActionFailed, "Ambiguous or changed Droplet snapshot ID"
-          end
-
+        # @return [Boolean] snapshot provenance and availability in the source region
+        def regional_snapshot?(id)
           snapshot = find_snapshot(id)
           return false unless snapshot
 
@@ -92,8 +99,8 @@ module Kitchen
             raise ActionFailed, "Snapshot does not match the requested Droplet and name"
           end
 
-          @receipt.record(snapshot_id: id) unless @receipt.snapshot_id
-          private_image_available?(id)
+          @receipt.observe_creation(snapshot.created_at)
+          snapshot.regions.is_a?(Array) && snapshot.regions.include?(@source.region)
         end
 
         # @param id [Integer] snapshot ID listed on the Droplet
@@ -116,11 +123,12 @@ module Kitchen
           raise ActionFailed, "Cannot read DigitalOcean image #{id}" unless response.status == 200
 
           image = JSON.parse(response.body).fetch("image")
-          unless image["id"] == id && image["name"] == @source.name &&
+          unless id.eql?(image["id"]) && image["name"] == @source.name &&
               image["type"] == "snapshot" && image["public"] == false
             raise ActionFailed, "Image #{id} is not the expected private snapshot"
           end
 
+          @receipt.observe_creation(image["created_at"]) if image.key?("created_at")
           case image["status"]
           when "available"
             image["regions"].is_a?(Array) && image["regions"].include?(@source.region)

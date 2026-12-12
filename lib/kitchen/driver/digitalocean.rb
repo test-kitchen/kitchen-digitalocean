@@ -147,7 +147,8 @@ module Kitchen
       # failed.
       #
       # @param state [Hash] mutable instance state, populated with
-      #   `:server_id`, `:hostname`, `:username` and `:port`
+      #   `:server_id`, `:hostname`, `:username`, `:port` and the
+      #   `:digitalocean_source` fingerprint for later publication
       # @return [void]
       # @raise [Kitchen::ActionFailed] if the API rejects the request, or the
       #   Droplet does not get a public IPv4 address before
@@ -194,8 +195,8 @@ module Kitchen
       # status, so the method polls until the Droplet becomes active and only
       # then issues the delete.
       #
-      # @param state [Hash] mutable instance state; `:server_id` and
-      #   `:hostname` are removed once the Droplet is gone
+      # @param state [Hash] mutable instance state; `:server_id`,
+      #   `:hostname` and `:digitalocean_source` are removed once the Droplet is gone
       # @return [void]
       # @raise [Kitchen::ActionFailed] if the API rejects the request, or the
       #   Droplet does not leave the `new` status before

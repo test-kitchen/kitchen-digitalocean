@@ -8,14 +8,19 @@ module Kitchen
     class Digitalocean
       # Checks the local verification and the live Droplet independently.
       class SnapshotSource
+        include SnapshotEvidence
+        extend SnapshotEvidence
+
         # Distributions that identify a Linux guest unambiguously.
         LINUX = ["AlmaLinux", "Arch Linux", "CentOS", "CoreOS", "Debian", "Fedora",
                  "Fedora Atomic", "Gentoo", "openSUSE", "RancherOS", "Rocky Linux", "Ubuntu"].freeze
 
         # @return [String, nil] identity captured only after a successful create
         def self.identity(droplet, instance, endpoint)
+          return unless valid_id?(droplet.id) && valid_id?(droplet.image&.id)
+
           attributes = [droplet.id, droplet.name, droplet.created_at, droplet.region&.slug,
-                        droplet.image&.id, droplet.public_ip, instance, endpoint]
+                        droplet.image.id, droplet.public_ip, instance, endpoint]
           return if attributes.any? { |value| value.to_s.empty? }
 
           Digest::SHA256.hexdigest(JSON.generate(attributes))
@@ -23,6 +28,9 @@ module Kitchen
 
         # @return [Integer] Kitchen's Droplet ID
         attr_reader :id
+
+        # @return [Time] creation time of the fingerprinted Droplet
+        attr_reader :created_at
 
         # @return [String] source region
         attr_reader :region
@@ -40,7 +48,7 @@ module Kitchen
           @instance = instance
           @endpoint = config[:api_url]
           @region = config[:region]
-          unless id.is_a?(Integer) && id > 0 && @identity && @hostname
+          unless valid_id?(id) && @identity && @hostname
             raise ActionFailed, "Recreate and verify the Droplet with this driver before publishing"
           end
 
@@ -58,9 +66,14 @@ module Kitchen
         # @param droplet [DropletKit::Droplet] current provider response
         # @return [Array<Integer>] snapshot IDs on the stopped source
         def snapshot_ids(droplet)
-          unless droplet.id == id && droplet.region&.slug == region && droplet.public_ip == @hostname &&
+          unless id.eql?(droplet.id) && droplet.region&.slug == region && droplet.public_ip == @hostname &&
               self.class.identity(droplet, @instance, @endpoint) == @identity
             raise ActionFailed, "Droplet identity does not match the Kitchen source"
+          end
+
+          @created_at = timestamp(droplet.created_at)
+          if created_at > Time.now
+            raise ActionFailed, "Invalid Droplet creation time"
           end
           unless droplet.status == "off" && LINUX.include?(droplet.image.distribution) && droplet.volume_ids == []
             raise ActionFailed, "Publishing requires a stopped Linux Droplet without attached volumes"
